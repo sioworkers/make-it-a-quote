@@ -10,8 +10,8 @@ pub const IMG_W: u32 = 500;
 pub const IMG_H: u32 = 380; // w/o text
 const IMG_H_TXT: u32 = 240; // w/ text
 const UP: f32 = 2.; // small imgs/gifs get scaled up at most this much
-const MAXF: usize = 150; // gif frames decoded at most
-const OUTF: usize = 40; // gif frames written at most, rest dropped evenly
+const MAXF: usize = 150; // gif/apng frames decoded at most
+const OUTF: usize = 40; // frames written at most, rest dropped evenly
 const GIF_PX: u64 = 8_000_000; // decode budget, frames * w * h
 pub const EMO: u32 = 0xF0000; // custom emoji k = char EMO+k (private use)
 pub const STY: u32 = 0xE000; // style marker = char STY+bits, style from here on (private use)
@@ -43,7 +43,10 @@ pub struct Card<'a> {
 	pub emoji: &'a [RgbImage],
 	pub sty: &'a [Option<Vec<u8>>; 3], // bold, bold italic, mono. None = fake bold / plain
 	pub theme: Theme,
+	pub more: &'a [Part<'a>], // messages after the first, same card
 }
+
+pub struct Part<'a> { pub text: &'a str, pub name: &'a str, pub user: &'a str }
 
 pub fn sty(c: char) -> Option<u32> { (c as u32).checked_sub(STY).filter(|&b| b < 64) }
 
@@ -272,38 +275,48 @@ fn compose(c: &Card, img: Option<&RgbImage>) -> (Vec<u8>, Option<Rect>) {
 	let (bg, tc, nc, uc) = c.theme.pal();
 	let mut cv = Cv { p: vec![bg; (W * H * 3) as usize], gc: Default::default(), th: c.theme };
 	if let Some(a) = c.av { avatar(&mut cv, a); }
-	let text = c.text.trim();
-	let img = img.map(|i| { let (w, h) = fit_img(i.width(), i.height(), !text.is_empty()); scale(i, w, h) });
-	let (np, up, rp) = (30., 22., 20.);
+	let bl: Vec<Part> = std::iter::once(Part { text: c.text, name: c.name, user: c.user }).chain(c.more.iter().map(|p| Part { text: p.text, name: p.name, user: p.user })).collect();
+	let n = bl.len();
+	let any = bl.iter().any(|b| !b.text.trim().is_empty());
+	let foot_of = |k: usize| k + 1 == n || bl[k + 1].user != bl[k].user; // consecutive messages by one person share a signature
+	let img = img.map(|i| { let (w, h) = fit_img(i.width(), i.height(), any); scale(i, w, h) });
+	let (np, up, rp) = if n > 1 { (24., 18., 20.) } else { (30., 22., 20.) };
 	let foot = np * 1.3 + 8. + up * 1.3; // name + user
 	let rh = if c.reply.is_some() { rp * 1.3 + 14. } else { 0. };
-	let ih = img.as_ref().map_or(0., |i| i.height() as f32 + if text.is_empty() { 0. } else { 28. });
-	let room = H as f32 - PAD * 2. - foot - 32. - ih - rh;
-	let (mut px, mut lines) = (64., vec![]);
-	while !text.is_empty() {
-		lines = wrap(&fs, 0, px, text, TW);
-		if lines.len() as f32 * px * 1.3 <= room || px <= 22. { break; }
+	let ih = img.as_ref().map_or(0., |i| i.height() as f32 + if any { 28. } else { 0. });
+	let gap = |k: usize| if bl[k].text.trim().is_empty() { 0. } else if foot_of(k) { 32. } else { 16. }; // after the text
+	let fixed: f32 = (0..n).map(|k| gap(k) + if foot_of(k) { foot } else { 0. } + if foot_of(k) && k + 1 < n { 28. } else { 0. }).sum();
+	let room = H as f32 - PAD * 2. - ih - rh - fixed;
+	let wrapped = |px: f32| -> Vec<Vec<String>> { bl.iter().map(|b| if b.text.trim().is_empty() { vec![] } else { wrap(&fs, 0, px, b.text.trim(), TW) }).collect() };
+	let mut px = if n > 1 { 44. } else { 64. };
+	let mut lines = wrapped(px);
+	while any {
+		if lines.iter().map(Vec::len).sum::<usize>() as f32 * px * 1.3 <= room || px <= 22. { break; }
 		px -= 2.;
+		lines = wrapped(px);
 	}
 	let max = (room / (px * 1.3)).floor().max(1.) as usize;
-	if lines.len() > max { lines.truncate(max);let l = lines.pop().unwrap_or_default();lines.push(fit(&fs, 0, px, &format!("{l}..."), TW)); }
-	let th = lines.len() as f32 * px * 1.3;
-	let total = rh + ih + th + if text.is_empty() { 0. } else { 32. } + foot;
+	if lines.iter().map(Vec::len).sum::<usize>() > max {
+		let per = (max / n).max(1); // even share of what fits, the rest is cut
+		for l in lines.iter_mut().filter(|l| l.len() > per) { l.truncate(per);let t = l.pop().unwrap_or_default();l.push(fit(&fs, 0, px, &format!("{t}..."), TW)); }
+	}
+	let lh = px * 1.3;
+	let total = rh + ih + lines.iter().map(|l| l.len() as f32 * lh).sum::<f32>() + fixed;
 	let mut y = ((H as f32 - total) / 2.).max(PAD);
 	if let Some(r) = c.reply { let r = fit(&fs, 1, rp, r, TW);cv.line(&fs, 1, rp, &r, y + rp * 1.3 * 0.78, uc);y += rh; }
 	let mut rect = None;
 	if let Some(i) = &img { let x = (TX + (TW - i.width() as f32) / 2.) as u32;cv.img(i, x, y as u32);rect = Some((x, y as u32, i.width(), i.height()));y += ih; }
-	for l in &lines {
-		let lh = px * 1.3;
-		cv.line(&fs, 0, px, l, y + lh * 0.78, tc);
-		y += lh;
+	for (k, b) in bl.iter().enumerate() {
+		for l in &lines[k] { cv.line(&fs, 0, px, l, y + lh * 0.78, tc);y += lh; }
+		y += gap(k);
+		if !foot_of(k) { continue; }
+		let t = fit(&fs, 1, np, &format!("- {}", b.name), TW);
+		cv.line(&fs, 1, np, &t, y + np * 1.3 * 0.78, nc);
+		y += np * 1.3 + 8.;
+		let t = fit(&fs, 0, up, b.user, TW);
+		cv.line(&fs, 0, up, &t, y + up * 1.3 * 0.78, uc);
+		y += up * 1.3 + 28.;
 	}
-	if !text.is_empty() { y += 32.; }
-	let n = fit(&fs, 1, np, &format!("- {}", c.name), TW);
-	cv.line(&fs, 1, np, &n, y + np * 1.3 * 0.78, nc);
-	y += np * 1.3 + 8.;
-	let u = fit(&fs, 0, up, c.user, TW);
-	cv.line(&fs, 0, up, &u, y + up * 1.3 * 0.78, uc);
 	(cv.p, rect)
 }
 
@@ -315,13 +328,40 @@ pub fn render(c: &Card, img: Option<&RgbImage>) -> Vec<u8> {
 	out
 }
 
-pub fn frames(b: &[u8]) -> Vec<(RgbImage, u16)> { // composited gif frames + delay in 1/100s, capped then thinned to OUTF
+pub fn frames(b: &[u8], bg: u8) -> Vec<(RgbImage, u16)> { // gif or apng -> composited frames + delay in 1/100s on bg, capped then thinned to OUTF. still png = none
+	let out = if b.starts_with(b"\x89PNG") { apng(b, bg) } else { gif(b, bg) };
+	if out.len() <= OUTF { return out; }
+	let k = out.len().div_ceil(OUTF);
+	out.chunks(k).map(|c| (c[0].0.clone(), c.iter().map(|f| f.1).sum())).collect()
+}
+
+fn apng(b: &[u8], bg: u8) -> Vec<(RgbImage, u16)> {
+	use image::AnimationDecoder;
+	let Ok(d) = image::codecs::png::PngDecoder::new(std::io::Cursor::new(b)) else { return vec![] };
+	if !d.is_apng().unwrap_or(false) { return vec![]; }
+	let (w, h) = image::ImageDecoder::dimensions(&d);
+	if w as u64 * h as u64 * 2 > GIF_PX { return vec![]; }
+	let Ok(a) = d.apng() else { return vec![] };
+	let (mut out, mut px) = (vec![], 0u64);
+	for f in a.into_frames() {
+		let Ok(f) = f else { break };
+		let (n, dn) = f.delay().numer_denom_ms();
+		let cs = (n as u64 / (dn.max(1) as u64 * 10)) as u16;
+		let im = f.into_buffer();
+		px += (im.width() * im.height()) as u64;
+		out.push((RgbImage::from_fn(im.width(), im.height(), |x, y| { let p = im.get_pixel(x, y).0;let a = p[3] as u32;image::Rgb([0, 1, 2].map(|c| ((p[c] as u32 * a + bg as u32 * (255 - a)) / 255) as u8)) }), if cs < 2 { 10 } else { cs }));
+		if out.len() >= MAXF || px >= GIF_PX { break; }
+	}
+	out
+}
+
+fn gif(b: &[u8], bg: u8) -> Vec<(RgbImage, u16)> {
 	let mut o = gif::DecodeOptions::new();o.set_color_output(gif::ColorOutput::Indexed);
 	let Ok(mut d) = o.read_info(std::io::Cursor::new(b)) else { return vec![] };
 	let (w, h) = (d.width() as usize, d.height() as usize);
 	let pal = |p: &[u8]| { let mut l = [0u8; 768];let n = p.len().min(768);l[..n].copy_from_slice(&p[..n]);l };
 	let glob = d.global_palette().map(pal).unwrap_or([0; 768]);
-	let (mut cv, mut out, mut px) = (vec![0u8; w * h * 3], vec![], 0u64);
+	let (mut cv, mut out, mut px) = (vec![bg; w * h * 3], vec![], 0u64);
 	while let Ok(Some(f)) = d.read_next_frame() {
 		let l = f.palette.as_deref().map(pal).unwrap_or(glob);
 		let (fx, fy, fw, fh) = (f.left as usize, f.top as usize, f.width as usize, f.height as usize);
@@ -335,16 +375,14 @@ pub fn frames(b: &[u8]) -> Vec<(RgbImage, u16)> { // composited gif frames + del
 		}
 		out.push((RgbImage::from_raw(w as u32, h as u32, cv.clone()).unwrap_or_default(), if f.delay < 2 { 10 } else { f.delay })); // <2 = browsers use 10
 		match (f.dispose, prev) {
-			(gif::DisposalMethod::Background, _) => { let mut y = fy;while y < (fy + fh).min(h) { let e = (fx + fw).min(w);if fx < e { cv[(y * w + fx) * 3..(y * w + e) * 3].fill(0); } y += 1; } }
+			(gif::DisposalMethod::Background, _) => { let mut y = fy;while y < (fy + fh).min(h) { let e = (fx + fw).min(w);if fx < e { cv[(y * w + fx) * 3..(y * w + e) * 3].fill(bg); } y += 1; } }
 			(gif::DisposalMethod::Previous, Some(p)) => cv = p,
 			_ => {}
 		}
 		px += (w * h) as u64;
 		if out.len() >= MAXF || px >= GIF_PX { break; }
 	}
-	if out.len() <= OUTF { return out; }
-	let k = out.len().div_ceil(OUTF);
-	out.chunks(k).map(|c| (c[0].0.clone(), c.iter().map(|f| f.1).sum())).collect()
+	out
 }
 
 fn quant(p: &[u8], gray: bool) -> Vec<u8> { // rgb -> palette idx. gray: idx = luma. color: 6x6x6 cube, near-gray px -> 40 step ramp at 216..
@@ -404,9 +442,17 @@ mod tests {
 		let cases: [Case; 7] = [("md", None, &md, Theme::Black, None), ("short", None, &short, Theme::Black, None), ("long", None, &long, Theme::Black, None), ("img", Some(&pic), "look at this", Theme::Black, Some("Replying to @someone")), ("only_img", Some(&pic), "", Theme::Black, None), ("white", Some(&pic), &short, Theme::White, Some("Replying to @someone")), ("color", Some(&pic), &short, Theme::Color, None)];
 		for (n, im, t, th, reply) in cases {
 			let t0 = std::time::Instant::now();
-			let c = Card { av: Some(&av), text: t, name, user: "@someone", reply, fb: &fb, emoji: &emo, sty: &Default::default(), theme: th };
+			let c = Card { av: Some(&av), text: t, name, user: "@someone", reply, fb: &fb, emoji: &emo, sty: &Default::default(), theme: th, more: &[] };
 			let png = render(&c, im);
 			eprintln!("{n}: {:?} {}KB", t0.elapsed(), png.len() / 1024);
+			assert_eq!(&png[1..4], b"PNG");
+			if let Ok(d) = std::env::var("MIAQ_OUT") { std::fs::write(format!("{d}/{n}.png"), png).unwrap(); }
+		}
+		let (t2, t3) = ("second message from the same person", "and a reply from somebody else, a bit longer so it wraps onto a second line");
+		let more = [Part { text: t2, name, user: "@someone" }, Part { text: t3, name: "Other Person", user: "@other" }, Part { text: &short, name: "Other Person", user: "@other" }];
+		for (n, im) in [("multi", None), ("multi_img", Some(&pic))] {
+			let c = Card { av: Some(&av), text: "first message", name, user: "@someone", reply: None, fb: &fb, emoji: &emo, sty: &Default::default(), theme: Theme::Black, more: &more };
+			let png = render(&c, im);
 			assert_eq!(&png[1..4], b"PNG");
 			if let Ok(d) = std::env::var("MIAQ_OUT") { std::fs::write(format!("{d}/{n}.png"), png).unwrap(); }
 		}
@@ -414,9 +460,9 @@ mod tests {
 			for (k, p) in g.split(',').enumerate() {
 				let b = std::fs::read(p).unwrap();
 				let t0 = std::time::Instant::now();
-				let fr = frames(&b);let t1 = t0.elapsed();
+				let fr = frames(&b, 0);let t1 = t0.elapsed();
 				let th = if k == 0 { Theme::Black } else { Theme::Color };
-				let c = Card { av: Some(&av), text: if k == 0 { "" } else { "when the cat" }, name, user: "@someone", reply: None, fb: &fb, emoji: &emo, sty: &Default::default(), theme: th };
+				let c = Card { av: Some(&av), text: if k == 0 { "" } else { "when the cat" }, name, user: "@someone", reply: None, fb: &fb, emoji: &emo, sty: &Default::default(), theme: th, more: &[] };
 				let out = render_gif(&c, &fr);
 				eprintln!("gif{k}: {} frames, decode {t1:?}, total {:?}, {}KB", fr.len(), t0.elapsed(), out.len() / 1024);
 				assert_eq!(&out[..3], b"GIF");
